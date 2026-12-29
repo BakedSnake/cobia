@@ -13,7 +13,8 @@
 
 enum selected {
     DOMS,
-    NETS
+    NETS,
+    SHELL
 };
 
 int HEIGHT                  = 0;
@@ -32,6 +33,22 @@ keyval_t settings[MAXSET]   = {0};
 int TOTAL_VM_COUNT          = 0;
 int TOTAL_NET_COUNT         = 0;
 int TOTAL_KEY_COUNT         = 0;
+
+char *DOMAIN_NAMES[256]     = {0};
+
+void get_domain_name_list(virConnectPtr conn)
+{
+    virDomainPtr *doms = get_all_domains(conn);
+    if (doms == NULL) return;
+
+    size_t count = 0;
+    for (int i = 0; i < TOTAL_VM_COUNT; ++i) {
+        if (!doms[i]) continue;
+
+        const char *name = virDomainGetName(doms[i]);
+        if (name) DOMAIN_NAMES[count++] = (char *)name;
+    }
+}
 
 void dom_list(virConnectPtr conn)
 {
@@ -145,14 +162,17 @@ void set_title(void)
 {
     char *title;
     switch (SELECTED) {
-        case DOMS:
-            title = " Domain ";
-            break;
-        case NETS:
-            title = " Network ";
-            break;
-        default:
-            break;
+    case DOMS:
+        title = " Domain ";
+        break;
+    case NETS:
+        title = " Network ";
+        break;
+    case SHELL:
+        title = " Shell ";
+        break;
+    default:
+        break;
     }
 
     mvwaddstr(MAIN_WIN, 0, (WIDTH - SIDEBAR_W)/2 - strlen(title)/2, title);
@@ -217,32 +237,43 @@ int main(int argc, char **argv)
     while(running) {
         char ch = wgetch(WIN);
         switch (ch) {
-            case 'g':
+        case 'g':
+            HIGHLIGHT = 0;
+            break;
+        case 'G':
+            HIGHLIGHT = DOMLIST_H;
+            break;
+        case 'j':
+            HIGHLIGHT += 1;
+            break;
+        case 'k':
+            HIGHLIGHT -= 1;
+            break;
+        case 'q':
+            running = 0;
+            break;
+        case 's':
+            SELECTED = SHELL;
+            break;
+        case 'S':
+            get_domain_name_list(conn);
+            start_domain(conn, DOMAIN_NAMES[HIGHLIGHT]);
+            break;
+        case 'H':
+            get_domain_name_list(conn);
+            stop_domain(conn, DOMAIN_NAMES[HIGHLIGHT]);
+            break;
+        case '\t':
+            if (SELECTED == DOMS) {
+                SELECTED = NETS;
                 HIGHLIGHT = 0;
-                break;
-            case 'G':
-                HIGHLIGHT = DOMLIST_H;
-                break;
-            case 'j':
-                HIGHLIGHT += 1;
-                break;
-            case 'k':
-                HIGHLIGHT -= 1;
-                break;
-            case 'q':
-                running = 0;
-                break;
-            case '\t':
-                if (SELECTED == DOMS) {
-                    SELECTED = NETS;
-                    HIGHLIGHT = 0;
-                } else {
-                    SELECTED = DOMS;
-                    HIGHLIGHT = 0;
-                }
-                break;
-            default:
-                break;
+            } else {
+                SELECTED = DOMS;
+                HIGHLIGHT = 0;
+            }
+            break;
+        default:
+            break;
         }
 
         if (ch == 10) CHOICE = HIGHLIGHT+1;
@@ -252,8 +283,11 @@ int main(int argc, char **argv)
             mvwhline(MAIN_WIN, HEIGHT - TOPBAR_H - 1, 1, ACS_HLINE, WIDTH - SIDEBAR_W - 2);
             set_title();
 
-            if (SELECTED == DOMS) {
-                virDomainPtr *doms = get_all_domains(conn);
+            virDomainPtr *doms = NULL;
+            virNetworkPtr *nets = NULL;
+            switch (SELECTED) {
+            case DOMS:
+                doms = get_all_domains(conn);
                 if (doms == NULL) return 1;
                 for (size_t i = 0; i < TOTAL_VM_COUNT; ++i) {
                     if (!doms[i]) break;
@@ -262,8 +296,9 @@ int main(int argc, char **argv)
                         break;
                     }
                 }
-            } else {
-                virNetworkPtr *nets = get_all_networks(conn);
+                break;
+            case NETS:
+                nets = get_all_networks(conn);
                 if (nets == NULL) return 1;
                 for (size_t i = 0; i < TOTAL_VM_COUNT; ++i) {
                     if (!nets[i]) break;
@@ -272,6 +307,11 @@ int main(int argc, char **argv)
                         break;
                     }
                 }
+                break;
+            case SHELL:
+                break;
+            default:
+                break;
             }
         }
 
