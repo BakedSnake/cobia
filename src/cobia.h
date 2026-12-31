@@ -7,6 +7,7 @@
 #define MAXKEYS     256
 #define MAXDISK     64
 #define MAXSET      256
+#define MAXVMS      256
 #define D_ATTSIZE   32
 
 typedef struct {
