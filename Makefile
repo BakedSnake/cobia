@@ -16,7 +16,7 @@ $(TARGET): $(OBJECTS)
 	$(CC) -o $@ $^ $(CFLAGS) $(LDFLAGS)
 
 $(TUI): $(TUI_OBJECTS)
-	$(CC) -o $@ $^ $(CFLAGS) $(LDFLAGS) -lncurses -ltinfo
+	$(CC) -o $@ $^ $(CFLAGS) $(LDFLAGS) -lncurses -lncursesw -ltinfo -lvterm
 
 clean:
 	rm -v cobia tcob src/*.o
