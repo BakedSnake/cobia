@@ -1,27 +1,15 @@
 #define NCURSES_WIDECHAR 1
 
-#include <ncursesw/ncurses.h>
 #include <locale.h>
 #include <pthread.h>
 #include <string.h>
 #include <unistd.h>
-#include <vterm.h>
-#include <wchar.h>
 
+#include "tui.h"
 #include "cobia.h"
 #include "virt.h"
 #include "xml.h"
 #include "console.h"
-
-#define ESC         0x1b
-#define TOPBAR_H    5
-#define SIDEBAR_W   30
-
-enum selected {
-    DOMS,
-    NETS,
-    SHELL
-};
 
 int HEIGHT                  = 0;
 int WIDTH                   = 0;
@@ -42,187 +30,6 @@ int TOTAL_KEY_COUNT         = 0;
 
 char *DOMAIN_NAMES[MAXVMS]  = {0};
 
-typedef struct {
-    virStreamPtr stream;
-    VTerm *vt;
-    VTermScreen *vtscr;
-    VTermState *vstate;
-    int rows, cols;
-    pthread_mutex_t m;
-    volatile int done, closed, error;
-} console_ctx;
-
-void vterm_output(const char *s, size_t len, void *user)
-{
-    console_ctx *ctx = user;
-    while (len > 0) {
-        int sent = virStreamSend(ctx->stream, s, len);
-        if (sent <= 0) break;
-
-        s += sent;
-        len -= sent;
-    }
-}
-
-void set_title(void)
-{
-    char *title;
-    switch (SELECTED) {
-    case DOMS:
-        title = " Domain ";
-        break;
-    case NETS:
-        title = " Network ";
-        break;
-    case SHELL:
-        title = " Shell ";
-        break;
-    default:
-        break;
-    }
-
-    mvwaddstr(MAIN_WIN, 0, (WIDTH - SIDEBAR_W)/2 - strlen(title)/2, title);
-}
-
-void tconsole_render(console_ctx *ctx)
-{
-    curs_set(1);
-    for (int row = 2; row < ctx->rows; ++row) {
-        wmove(MAIN_WIN, row, 1);
-        for (int col = 0; col < ctx->cols; ++col) {
-            VTermScreenCell cell;
-            if (!vterm_screen_get_cell(ctx->vtscr,
-                        (VTermPos){ .row = row-2, .col = col }, &cell))
-                continue;
-
-            chtype a = A_NORMAL;
-            if (cell.attrs.bold)        a |= A_BOLD;
-            if (cell.attrs.underline)   a |= A_UNDERLINE;
-            if (cell.attrs.reverse)     a |= A_REVERSE;
-            if (cell.attrs.blink)       a |= A_BLINK;
-            if (cell.attrs.italic)      a |= A_ITALIC;
-
-            uint32_t ch = cell.chars[0];
-            if (ch == 0 || ch == (uint32_t)-1)
-                ch = ' ';
-
-            if (ch < 128) {
-                wattron(MAIN_WIN, a);
-                waddch(MAIN_WIN, ch);
-                wattroff(MAIN_WIN, a);
-            } else {
-                wchar_t wcs[2] = { (wchar_t)ch, 0 };
-                cchar_t cc;
-                setcchar(&cc, wcs, a, 0, NULL);
-                wadd_wch(MAIN_WIN, &cc);
-            }
-        }
-    }
-
-    mvwhline(MAIN_WIN, 0, 1, ACS_HLINE, WIDTH - SIDEBAR_W - 2);
-    mvwhline(MAIN_WIN, HEIGHT - TOPBAR_H - 1, 1, ACS_HLINE, WIDTH - SIDEBAR_W - 2);
-    set_title();
-
-    VTermPos cp;
-    vterm_state_get_cursorpos(ctx->vstate, &cp);
-    wmove(MAIN_WIN, cp.row+1, cp.col+1);
-    wrefresh(MAIN_WIN);
-}
-
-void *tconsole_reader(void *arg)
-{
-    console_ctx *ctx = arg;
-    char buf[CONBUF_SIZE];
-
-    for (;;) {
-        int r = virStreamRecv(ctx->stream, buf, sizeof(buf));
-        if (r == 0) {
-            ctx->closed = 1;
-            break;
-        }
-
-        if (r < 0) {
-            ctx->error = 1;
-            break;
-        }
-
-        pthread_mutex_lock(&ctx->m);
-        vterm_input_write(ctx->vt, buf, (size_t)r);
-        tconsole_render(ctx);
-        pthread_mutex_unlock(&ctx->m);
-    }
-
-    ctx->done = 1;
-    return NULL;
-}
-
-int start_tconsole(virConnectPtr conn, const char *name)
-{
-    int rc = 0;
-    pthread_t td;
-    virDomainPtr dom;
-    virStreamPtr stream;
-
-    dom = get_domain(conn, name);
-    if (!dom) return 1;
-
-    stream = virStreamNew(conn, 0);
-    if (!stream) {
-        virDomainFree(dom);
-        return 1;
-    }
-
-    if (virDomainOpenConsole(dom, NULL, stream, 0) < 0) {
-        virStreamFree(stream);
-        virDomainFree(dom);
-        return 1;
-    }
-
-    console_ctx ctx = {
-        .stream = stream,
-        .m = PTHREAD_MUTEX_INITIALIZER,
-        .done = 0, .closed = 0, .error = 0
-    };
-
-    getmaxyx(MAIN_WIN, ctx.rows, ctx.cols);
-    ctx.vt = vterm_new(ctx.rows-2, ctx.cols);
-    vterm_set_utf8(ctx.vt, 1);
-    ctx.vtscr = vterm_obtain_screen(ctx.vt);
-    ctx.vstate = vterm_obtain_state(ctx.vt);
-    vterm_screen_reset(ctx.vtscr, 1);
-    vterm_output_set_callback(ctx.vt, vterm_output, &ctx);
-
-    nodelay(MAIN_WIN, 1);
-    scrollok(MAIN_WIN, 1);
-    pthread_create(&td, NULL, tconsole_reader, &ctx);
-
-    while (!ctx.done) {
-        pthread_mutex_lock(&ctx.m);
-        int c = wgetch(MAIN_WIN);
-        pthread_mutex_unlock(&ctx.m);
-
-        if (c == ERR) { napms(10); continue; }
-        if (c == ESC) break;
-        if (c == '\n') c = '\r';
-
-        if (!ctx.closed) {
-            char ch = (char)c;
-            if (virStreamSend(stream, &ch, 1) < 0) {
-                rc = -1;
-                break;
-            }
-        }
-    }
-
-    if (!ctx.closed)
-        virStreamAbort(ctx.stream);
-    pthread_join(td, NULL);
-    virStreamFree(stream);
-    virDomainFree(dom);
-    curs_set(0);
-    return rc;
-}
-
 void get_domain_name_list(virConnectPtr conn)
 {
     virDomainPtr *doms = get_all_domains(conn);
@@ -237,7 +44,7 @@ void get_domain_name_list(virConnectPtr conn)
     }
 }
 
-void dom_list(virConnectPtr conn)
+void render_domain_list(virConnectPtr conn)
 {
     virDomainPtr *doms = get_all_domains(conn);
     if (doms == NULL) return;
@@ -268,7 +75,7 @@ void dom_list(virConnectPtr conn)
     }
 }
 
-void net_list(virConnectPtr conn)
+void render_net_list(virConnectPtr conn)
 {
     virNetworkPtr *nets = get_all_networks(conn);
     if (nets == NULL) return;
@@ -295,7 +102,27 @@ void net_list(virConnectPtr conn)
     }
 }
 
-void show_info(virConnectPtr conn, const char *name)
+void render_main_win_title(void)
+{
+    char *title;
+    switch (SELECTED) {
+    case DOMS:
+        title = " Domain ";
+        break;
+    case NETS:
+        title = " Network ";
+        break;
+    case SHELL:
+        title = " Shell ";
+        break;
+    default:
+        break;
+    }
+
+    mvwaddstr(MAIN_WIN, 0, (WIDTH - SIDEBAR_W)/2 - strlen(title)/2, title);
+}
+
+void render_domain_info(virConnectPtr conn, const char *name)
 {
     virDomainPtr dom = get_domain(conn, name);
     if (dom != NULL) {
@@ -320,7 +147,7 @@ void show_info(virConnectPtr conn, const char *name)
     }
 }
 
-void show_ninfo(virConnectPtr conn, const char *name)
+void render_net_info(virConnectPtr conn, const char *name)
 {
     char *netxml = get_network_settings(conn, name);
     if (netxml != NULL) {
@@ -394,15 +221,15 @@ int main(int argc, char **argv)
     char *dom_title = "Domains";
     mvwaddstr(SIDE_WIN, 0, 1 , dom_title);
     wattroff(SIDE_WIN, A_BOLD);
-    dom_list(conn);
+    render_domain_list(conn);
 
     wattron(SIDE_WIN, A_BOLD);
     char *net_title = "Networks";
     mvwaddstr(SIDE_WIN, DOMLIST_H + 3, 1, net_title);
     wattroff(SIDE_WIN, A_BOLD);
-    net_list(conn);
+    render_net_list(conn);
 
-    set_title();
+    render_main_win_title();
     wrefresh(WIN);
     wrefresh(MAIN_WIN);
     wrefresh(SIDE_WIN);
@@ -458,7 +285,7 @@ int main(int argc, char **argv)
             wclear(MAIN_WIN);
             mvwhline(MAIN_WIN, 0, 1, ACS_HLINE, WIDTH - SIDEBAR_W - 2);
             mvwhline(MAIN_WIN, HEIGHT - TOPBAR_H - 1, 1, ACS_HLINE, WIDTH - SIDEBAR_W - 2);
-            set_title();
+            render_main_win_title();
 
             virDomainPtr dom = NULL;
             virDomainPtr *doms = NULL;
@@ -470,7 +297,7 @@ int main(int argc, char **argv)
                 for (size_t i = 0; i < TOTAL_VM_COUNT; ++i) {
                     if (!doms[i]) break;
                     if ((int)i + 1 == CHOICE) {
-                        show_info(conn, virDomainGetName(doms[i]));
+                        render_domain_info(conn, virDomainGetName(doms[i]));
                         break;
                     }
                 }
@@ -481,7 +308,7 @@ int main(int argc, char **argv)
                 for (size_t i = 0; i < TOTAL_VM_COUNT; ++i) {
                     if (!nets[i]) break;
                     if ((int)i + 1 == CHOICE) {
-                        show_ninfo(conn, virNetworkGetName(nets[i]));
+                        render_net_info(conn, virNetworkGetName(nets[i]));
                         break;
                     }
                 }
@@ -491,8 +318,8 @@ int main(int argc, char **argv)
             }
         }
 
-        dom_list(conn);
-        net_list(conn);
+        render_domain_list(conn);
+        render_net_list(conn);
 
         wrefresh(WIN);
         wrefresh(MAIN_WIN);
@@ -504,4 +331,155 @@ int main(int argc, char **argv)
     endwin();
     virConnectClose(conn);
     return 0;
+}
+
+void vterm_output(const char *s, size_t len, void *user)
+{
+    console_ctx *ctx = user;
+    while (len > 0) {
+        int sent = virStreamSend(ctx->stream, s, len);
+        if (sent <= 0) break;
+
+        s += sent;
+        len -= sent;
+    }
+}
+
+void render_tconsole(console_ctx *ctx)
+{
+    curs_set(1);
+    for (int row = 2; row < ctx->rows; ++row) {
+        wmove(MAIN_WIN, row, 1);
+        for (int col = 0; col < ctx->cols; ++col) {
+            VTermScreenCell cell;
+            if (!vterm_screen_get_cell(ctx->vtscr,
+                        (VTermPos){ .row = row-2, .col = col }, &cell))
+                continue;
+
+            chtype a = A_NORMAL;
+            if (cell.attrs.bold)        a |= A_BOLD;
+            if (cell.attrs.underline)   a |= A_UNDERLINE;
+            if (cell.attrs.reverse)     a |= A_REVERSE;
+            if (cell.attrs.blink)       a |= A_BLINK;
+            if (cell.attrs.italic)      a |= A_ITALIC;
+
+            uint32_t ch = cell.chars[0];
+            if (ch == 0 || ch == (uint32_t)-1)
+                ch = ' ';
+
+            if (ch < 128) {
+                wattron(MAIN_WIN, a);
+                waddch(MAIN_WIN, ch);
+                wattroff(MAIN_WIN, a);
+            } else {
+                wchar_t wcs[2] = { (wchar_t)ch, 0 };
+                cchar_t cc;
+                setcchar(&cc, wcs, a, 0, NULL);
+                wadd_wch(MAIN_WIN, &cc);
+            }
+        }
+    }
+
+    mvwhline(MAIN_WIN, 0, 1, ACS_HLINE, WIDTH - SIDEBAR_W - 2);
+    mvwhline(MAIN_WIN, HEIGHT - TOPBAR_H - 1, 1, ACS_HLINE, WIDTH - SIDEBAR_W - 2);
+    render_main_win_title();
+
+    VTermPos cp;
+    vterm_state_get_cursorpos(ctx->vstate, &cp);
+    wmove(MAIN_WIN, cp.row+1, cp.col+1);
+    wrefresh(MAIN_WIN);
+}
+
+void *tconsole_reader(void *arg)
+{
+    console_ctx *ctx = arg;
+    char buf[CONBUF_SIZE];
+
+    for (;;) {
+        int r = virStreamRecv(ctx->stream, buf, sizeof(buf));
+        if (r == 0) {
+            ctx->closed = 1;
+            break;
+        }
+
+        if (r < 0) {
+            ctx->error = 1;
+            break;
+        }
+
+        pthread_mutex_lock(&ctx->m);
+        vterm_input_write(ctx->vt, buf, (size_t)r);
+        render_tconsole(ctx);
+        pthread_mutex_unlock(&ctx->m);
+    }
+
+    ctx->done = 1;
+    return NULL;
+}
+
+int start_tconsole(virConnectPtr conn, const char *name)
+{
+    int rc = 0;
+    pthread_t td;
+    virDomainPtr dom;
+    virStreamPtr stream;
+
+    dom = get_domain(conn, name);
+    if (!dom) return 1;
+
+    stream = virStreamNew(conn, 0);
+    if (!stream) {
+        virDomainFree(dom);
+        return 1;
+    }
+
+    if (virDomainOpenConsole(dom, NULL, stream, 0) < 0) {
+        virStreamFree(stream);
+        virDomainFree(dom);
+        return 1;
+    }
+
+    console_ctx ctx = {
+        .stream = stream,
+        .m = PTHREAD_MUTEX_INITIALIZER,
+        .done = 0, .closed = 0, .error = 0
+    };
+
+    getmaxyx(MAIN_WIN, ctx.rows, ctx.cols);
+    ctx.vt = vterm_new(ctx.rows-2, ctx.cols);
+    vterm_set_utf8(ctx.vt, 1);
+    ctx.vtscr = vterm_obtain_screen(ctx.vt);
+    ctx.vstate = vterm_obtain_state(ctx.vt);
+    vterm_screen_reset(ctx.vtscr, 1);
+    vterm_output_set_callback(ctx.vt, vterm_output, &ctx);
+
+    nodelay(MAIN_WIN, 1);
+    scrollok(MAIN_WIN, 1);
+    pthread_create(&td, NULL, tconsole_reader, &ctx);
+
+    while (!ctx.done) {
+        pthread_mutex_lock(&ctx.m);
+        int c = wgetch(MAIN_WIN);
+        pthread_mutex_unlock(&ctx.m);
+
+        if (c == ERR) { napms(10); continue; }
+        if (c == ESC) break;
+        if (c == '\n') c = '\r';
+
+        if (!ctx.closed) {
+            char ch = (char)c;
+            if (virStreamSend(stream, &ch, 1) < 0) {
+                rc = -1;
+                break;
+            }
+        }
+    }
+
+    if (!ctx.closed)
+        virStreamAbort(ctx.stream);
+    pthread_join(td, NULL);
+    virStreamFree(stream);
+    virDomainFree(dom);
+    curs_set(0);
+    return rc;
 }
